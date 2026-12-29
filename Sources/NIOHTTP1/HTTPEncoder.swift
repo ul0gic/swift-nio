@@ -147,21 +147,19 @@ private func correctlyFrameTransportHeaders(
             headers.remove(name: "transfer-encoding")
             return .contentLength
         }
-        if version.major == 1 && version.minor >= 1 {
-            return headers["transfer-encoding"].first == "chunked" ? .chunked : .neither
-        }
-        return .neither
+        return messageIsChunked(headers: headers, version: version) ? .chunked : .neither
     }
 }
 
 /// Validates the response/request headers to ensure that we correctly send the body with chunked transfer
 /// encoding, when needed.
 private func messageIsChunked(headers: HTTPHeaders, version: HTTPVersion) -> Bool {
-    if version.major == 1 && version.minor >= 1 {
-        return headers.first(name: "transfer-encoding") == "chunked" ? true : false
-    } else {
+    guard version.major == 1 && version.minor >= 1,
+        let coding = headers[canonicalForm: "transfer-encoding"].last
+    else {
         return false
     }
+    return coding.utf8.compareCaseInsensitiveASCIIBytes(to: "chunked".utf8)
 }
 
 /// A `ChannelOutboundHandler` that can serialize HTTP requests.

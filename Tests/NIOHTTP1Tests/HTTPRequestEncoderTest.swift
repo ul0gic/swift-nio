@@ -448,6 +448,35 @@ class HTTPRequestEncoderTests: XCTestCase {
         XCTAssertEqual(trailerBuffer, ByteBuffer(string: "0\r\n\r\n"))
     }
 
+    func testChunkedFramingUsesTheFinalTransferCodingCaseInsensitively() throws {
+        let cases: [(HTTPMethod, HTTPRequestEncoder.Configuration, [String])] = [
+            (.GET, .init(), ["ChUnKeD"]),
+            (.POST, .noFramingTransformation, ["deflate, ChUnKeD"]),
+            (.POST, .noFramingTransformation, ["deflate", "ChUnKeD"]),
+        ]
+        // An empty zlib stream is a valid payload for the deflate transfer coding.
+        let body = ByteBuffer(bytes: [0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01])
+        for (method, configuration, values) in cases {
+            let channel = EmbeddedChannel(handler: HTTPRequestEncoder(configuration: configuration))
+            let headers = HTTPHeaders(values.map { ("transfer-encoding", $0) })
+            let request = HTTPRequestHead(version: .http1_1, method: method, uri: "/uri", headers: headers)
+            try channel.writeOutbound(HTTPClientRequestPart.head(request))
+            XCTAssertNotNil(try channel.readOutbound(as: ByteBuffer.self))
+            try channel.writeOutbound(HTTPClientRequestPart.body(.byteBuffer(body)))
+            try channel.writeOutbound(HTTPClientRequestPart.end(nil))
+
+            var encoded = ByteBuffer()
+            while var part = try channel.readOutbound(as: ByteBuffer.self) {
+                encoded.writeBuffer(&part)
+            }
+            var expected = ByteBuffer(string: "8\r\n")
+            expected.writeBytes(body.readableBytesView)
+            expected.writeString("\r\n0\r\n\r\n")
+            XCTAssertEqual(encoded, expected, "\(values)")
+            XCTAssertTrue(try channel.finish().isClean)
+        }
+    }
+
     func testConflictingFramingHeadersStripsTransferEncoding() throws {
         let headers = HTTPHeaders([
             ("transfer-encoding", "chunked"),
