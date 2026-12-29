@@ -53,6 +53,11 @@ private class BetterHTTPParser {
     private let kind: HTTPDecoderKind
     var requestHeads = CircularBuffer<HTTPRequestHead>(initialCapacity: 1)
 
+    var isAtMessageBoundary: Bool {
+        guard case .beforeMessageBegin = self.decodingState else { return false }
+        return self.httpErrno == nil && self.richerError == nil
+    }
+
     enum MessageContinuation {
         case normal
         case skipBody
@@ -591,6 +596,12 @@ public final class HTTPDecoder<In, Out>: ByteToMessageDecoder, HTTPDecoderDelega
     /// Set via the internal initializer used by `configureHTTPServerPipeline`; `nil` otherwise
     /// (client decoding, or direct use), in which case decoding is unaffected.
     private var responseEncoder: HTTPResponseEncoder? = nil
+
+    /// True between messages, outside a decode call, while the parser can accept another message.
+    /// Check on the channel's event loop. This does not establish that the underlying connection is idle.
+    public var isAtMessageBoundary: Bool {
+        self.context == nil && !self.stopParsing && self.parser.isAtMessageBoundary
+    }
 
     /// Creates a new instance of `HTTPDecoder`.
     ///
