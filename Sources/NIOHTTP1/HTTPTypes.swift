@@ -549,11 +549,15 @@ extension ByteBuffer {
     ///
     /// - Parameter headers: The header block to serialize. Writing it will increment
     ///     the writer index of this buffer.
-    mutating func write(headers: HTTPHeaders) {
+    mutating func write(headers: HTTPHeaders, preserveHeaderFieldBytes: Bool = false) {
         for header in headers.headers {
             self.writeString(header.0)
             self.writeStaticString(headerSeparator)
-            self.writeString(header.1)
+            if preserveHeaderFieldBytes {
+                self.writeBytes(header.1.unicodeScalars.lazy.map { UInt8($0.value) })
+            } else {
+                self.writeString(header.1)
+            }
             self.writeStaticString(crlf)
         }
         self.writeStaticString(crlf)

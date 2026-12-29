@@ -582,6 +582,7 @@ public final class HTTPDecoder<In, Out>: ByteToMessageDecoder, HTTPDecoderDelega
     private let parser: BetterHTTPParser
     private let leftOverBytesStrategy: RemoveAfterUpgradeStrategy
     private let informationalResponseStrategy: NIOInformationalResponseStrategy
+    private let preserveHeaderFieldBytes: Bool
     private let kind: HTTPDecoderKind
     private var stopParsing = false  // set on upgrade or HTTP version error
     private var lastResponseHeaderWasInformational = false
@@ -627,10 +628,26 @@ public final class HTTPDecoder<In, Out>: ByteToMessageDecoder, HTTPDecoderDelega
     ///   - informationalResponseStrategy: Should informational responses (like http status 100) be forwarded or dropped.
     ///                              Default is `.drop`. This property is only respected when decoding responses.
     ///   - limitConfiguration: The configuration for the decoder's parsing limits.
-    public init(
+    public convenience init(
         leftOverBytesStrategy: RemoveAfterUpgradeStrategy = .dropBytes,
         informationalResponseStrategy: NIOInformationalResponseStrategy = .drop,
         limitConfiguration: NIOHTTPDecoderLimitConfiguration = .init()
+    ) {
+        self.init(
+            leftOverBytesStrategy: leftOverBytesStrategy,
+            informationalResponseStrategy: informationalResponseStrategy,
+            limitConfiguration: limitConfiguration,
+            preserveHeaderFieldBytes: false
+        )
+    }
+
+    /// With byte preservation enabled, each header and trailer value byte maps to its equal-valued Unicode scalar.
+    /// Enable the matching encoder option when forwarding these fields.
+    public init(
+        leftOverBytesStrategy: RemoveAfterUpgradeStrategy = .dropBytes,
+        informationalResponseStrategy: NIOInformationalResponseStrategy = .drop,
+        limitConfiguration: NIOHTTPDecoderLimitConfiguration = .init(),
+        preserveHeaderFieldBytes: Bool
     ) {
         self.headers.reserveCapacity(16)
         if In.self == HTTPServerRequestPart.self {
@@ -643,6 +660,7 @@ public final class HTTPDecoder<In, Out>: ByteToMessageDecoder, HTTPDecoderDelega
         self.parser = BetterHTTPParser(kind: kind, configuration: limitConfiguration)
         self.leftOverBytesStrategy = leftOverBytesStrategy
         self.informationalResponseStrategy = informationalResponseStrategy
+        self.preserveHeaderFieldBytes = preserveHeaderFieldBytes
     }
 
     /// Creates a request decoder that feeds each decoded request's method to `responseEncoder`, so
@@ -694,7 +712,7 @@ public final class HTTPDecoder<In, Out>: ByteToMessageDecoder, HTTPDecoderDelega
     }
 
     func didReceiveHeaderValue(_ bytes: UnsafeRawBufferPointer) {
-        self.headers.append((self.currentHeaderName!, String(decoding: bytes, as: Unicode.UTF8.self)))
+        self.headers.append((self.currentHeaderName!, self.decodeHeaderFieldValue(bytes)))
         self.currentHeaderName = nil
     }
 
@@ -712,8 +730,15 @@ public final class HTTPDecoder<In, Out>: ByteToMessageDecoder, HTTPDecoderDelega
         if self.trailers == nil {
             self.trailers = []
         }
-        self.trailers?.append((self.currentHeaderName!, String(decoding: bytes, as: Unicode.UTF8.self)))
+        self.trailers?.append((self.currentHeaderName!, self.decodeHeaderFieldValue(bytes)))
         self.currentHeaderName = nil
+    }
+
+    private func decodeHeaderFieldValue(_ bytes: UnsafeRawBufferPointer) -> String {
+        if self.preserveHeaderFieldBytes {
+            return String(String.UnicodeScalarView(bytes.map { UnicodeScalar($0) }))
+        }
+        return String(decoding: bytes, as: Unicode.UTF8.self)
     }
 
     func didReceiveURL(_ bytes: UnsafeRawBufferPointer) {
