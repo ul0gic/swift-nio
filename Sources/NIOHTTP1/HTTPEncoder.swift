@@ -14,6 +14,25 @@
 
 import NIOCore
 
+private func validateHeaderFields(
+    _ headers: HTTPHeaders?,
+    preserveHeaderFieldBytes: Bool,
+    context: ChannelHandlerContext,
+    promise: EventLoopPromise<Void>?
+) -> Bool {
+    guard preserveHeaderFieldBytes, let headers else {
+        return true
+    }
+    guard headers.areValidToSend,
+        headers.allSatisfy({ !$0.name.isEmpty && $0.value.unicodeScalars.allSatisfy { $0.value <= 0xFF } })
+    else {
+        promise?.fail(HTTPParserError.invalidHeaderToken)
+        context.fireErrorCaught(HTTPParserError.invalidHeaderToken)
+        return false
+    }
+    return true
+}
+
 private func writeChunk(
     wrapOutboundOut: (IOData) -> NIOAny,
     context: ChannelHandlerContext,
@@ -64,6 +83,7 @@ private func writeTrailers(
     context: ChannelHandlerContext,
     isChunked: Bool,
     trailers: HTTPHeaders?,
+    preserveHeaderFieldBytes: Bool,
     promise: EventLoopPromise<Void>?
 ) {
     switch (isChunked, promise) {
@@ -72,7 +92,7 @@ private func writeTrailers(
         if let trailers = trailers {
             buffer = context.channel.allocator.buffer(capacity: 256)
             buffer.writeStaticString("0\r\n")
-            buffer.write(headers: trailers)  // Includes trailing CRLF.
+            buffer.write(headers: trailers, preserveHeaderFieldBytes: preserveHeaderFieldBytes)
         } else {
             buffer = context.channel.allocator.buffer(capacity: 8)
             buffer.writeStaticString("0\r\n\r\n")
@@ -96,12 +116,13 @@ private func writeHead(
     writeStartLine: (inout ByteBuffer) -> Void,
     context: ChannelHandlerContext,
     headers: HTTPHeaders,
+    preserveHeaderFieldBytes: Bool,
     promise: EventLoopPromise<Void>?
 ) {
 
     var buffer = context.channel.allocator.buffer(capacity: 256)
     writeStartLine(&buffer)
-    buffer.write(headers: headers)
+    buffer.write(headers: headers, preserveHeaderFieldBytes: preserveHeaderFieldBytes)
     context.write(wrapOutboundOut(.byteBuffer(buffer)), promise: promise)
 }
 
@@ -184,8 +205,12 @@ public final class HTTPRequestEncoder: ChannelOutboundHandler, RemovableChannelH
         /// headers yourself, to skip NIO's transformation.
         public var automaticallySetFramingHeaders: Bool
 
+        /// Write one byte per Unicode scalar in header and trailer values. Scalars above U+00FF fail the write.
+        public var preserveHeaderFieldBytes: Bool
+
         public init() {
             self.automaticallySetFramingHeaders = true
+            self.preserveHeaderFieldBytes = false
         }
     }
 
@@ -204,6 +229,12 @@ public final class HTTPRequestEncoder: ChannelOutboundHandler, RemovableChannelH
     public func write(context: ChannelHandlerContext, data: NIOAny, promise: EventLoopPromise<Void>?) {
         switch HTTPRequestEncoder.unwrapOutboundIn(data) {
         case .head(var request):
+            guard validateHeaderFields(
+                request.headers,
+                preserveHeaderFieldBytes: self.configuration.preserveHeaderFieldBytes,
+                context: context,
+                promise: promise
+            ) else { return }
             if self.configuration.automaticallySetFramingHeaders {
                 self.isChunked =
                     correctlyFrameTransportHeaders(
@@ -222,6 +253,7 @@ public final class HTTPRequestEncoder: ChannelOutboundHandler, RemovableChannelH
                 },
                 context: context,
                 headers: request.headers,
+                preserveHeaderFieldBytes: self.configuration.preserveHeaderFieldBytes,
                 promise: promise
             )
         case .body(let bodyPart):
@@ -233,11 +265,18 @@ public final class HTTPRequestEncoder: ChannelOutboundHandler, RemovableChannelH
                 promise: promise
             )
         case .end(let trailers):
+            guard validateHeaderFields(
+                trailers,
+                preserveHeaderFieldBytes: self.configuration.preserveHeaderFieldBytes,
+                context: context,
+                promise: promise
+            ) else { return }
             writeTrailers(
                 wrapOutboundOut: HTTPRequestEncoder.wrapOutboundOut,
                 context: context,
                 isChunked: self.isChunked,
                 trailers: trailers,
+                preserveHeaderFieldBytes: self.configuration.preserveHeaderFieldBytes,
                 promise: promise
             )
         }
@@ -269,8 +308,12 @@ public final class HTTPResponseEncoder: ChannelOutboundHandler, RemovableChannel
         /// headers yourself, to skip NIO's transformation.
         public var automaticallySetFramingHeaders: Bool
 
+        /// Write one byte per Unicode scalar in header and trailer values. Scalars above U+00FF fail the write.
+        public var preserveHeaderFieldBytes: Bool
+
         public init() {
             self.automaticallySetFramingHeaders = true
+            self.preserveHeaderFieldBytes = false
         }
     }
 
@@ -313,6 +356,12 @@ public final class HTTPResponseEncoder: ChannelOutboundHandler, RemovableChannel
     public func write(context: ChannelHandlerContext, data: NIOAny, promise: EventLoopPromise<Void>?) {
         switch HTTPResponseEncoder.unwrapOutboundIn(data) {
         case .head(var response):
+            guard validateHeaderFields(
+                response.headers,
+                preserveHeaderFieldBytes: self.configuration.preserveHeaderFieldBytes,
+                context: context,
+                promise: promise
+            ) else { return }
             // Correlate this response with the request it answers. Responses to HEAD and CONNECT
             // must not carry a body. A non-final 1xx (except 101) response is followed by a further
             // head, so we don't consume the pending request method for it (mirrors
@@ -368,6 +417,7 @@ public final class HTTPResponseEncoder: ChannelOutboundHandler, RemovableChannel
                 },
                 context: context,
                 headers: response.headers,
+                preserveHeaderFieldBytes: self.configuration.preserveHeaderFieldBytes,
                 promise: promise
             )
         case .body(let bodyPart):
@@ -387,6 +437,12 @@ public final class HTTPResponseEncoder: ChannelOutboundHandler, RemovableChannel
                 )
             }
         case .end(let trailers):
+            guard validateHeaderFields(
+                trailers,
+                preserveHeaderFieldBytes: self.configuration.preserveHeaderFieldBytes,
+                context: context,
+                promise: promise
+            ) else { return }
             if self.suppressResponseBody {
                 // A HEAD/CONNECT response must not be chunked.
                 // When we receive the response head, we actually set this to false if we are
@@ -399,6 +455,7 @@ public final class HTTPResponseEncoder: ChannelOutboundHandler, RemovableChannel
                 context: context,
                 isChunked: self.isChunked,
                 trailers: trailers,
+                preserveHeaderFieldBytes: self.configuration.preserveHeaderFieldBytes,
                 promise: promise
             )
         }
